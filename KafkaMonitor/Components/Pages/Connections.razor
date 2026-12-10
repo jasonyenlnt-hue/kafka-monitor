@@ -1,0 +1,103 @@
+@page "/connections"
+@inject ClusterRegistry ClusterRegistry
+@inject KafkaAdminService KafkaAdmin
+@inject ClusterSelectionState Selection
+
+<PageTitle>連線管理 · Kafka Monitor</PageTitle>
+<section class="connections-page">
+    <div class="connections-title"><div><div class="eyebrow">SETTINGS</div><h1>連線管理</h1><p>管理 Kafka 叢集與安全設定</p></div><button class="button button-primary" @onclick="NewConnection">＋ 新增連線</button></div>
+    @if (_status is not null) { <div class="notice @(_statusIsError ? "notice-error" : "notice-success")" role="status">@_status</div> }
+    <div class="connections-layout">
+        <aside class="cluster-list-panel"><h2>已儲存叢集</h2>
+            @foreach (var item in _clusters)
+            {
+                <button @key="item.Id" class="cluster-card @(item.Id == _form.Id ? "selected" : "")" @onclick="() => Edit(item.Id)"><span class="cluster-card-top"><strong>@item.Name</strong>@if (item.IsDemo) { <span class="status-badge status-demo">示範</span> }</span><span class="cluster-endpoint">@item.BootstrapServers</span></button>
+            }
+        </aside>
+        <section class="connection-form-panel">
+            <div class="panel-toolbar"><div><h2>@(_form.Id.Length == 0 ? "新增 Kafka 連線" : _form.Name)</h2><span>Bootstrap Servers 支援以逗號分隔多個節點</span></div><div class="form-actions"><button class="button button-secondary" @onclick="TestConnectionAsync" disabled="@_busy">測試連線</button><button class="button button-primary" type="submit" form="connection-form" disabled="@_busy">儲存設定</button></div></div>
+            <EditForm id="connection-form" Model="_form" OnValidSubmit="SaveAsync" FormName="connection">
+                <DataAnnotationsValidator />
+                <div class="form-grid">
+                    <label class="form-field"><span>顯示名稱</span><InputText @bind-Value="_form.Name" placeholder="例如：台北正式環境" /><ValidationMessage For="() => _form.Name" /></label>
+                    <label class="form-field form-field-wide"><span>Bootstrap Servers</span><InputTextArea @bind-Value="_form.BootstrapServers" rows="2" placeholder="kafka-1.example.test:9093, kafka-2.example.test:9093" /><ValidationMessage For="() => _form.BootstrapServers" /></label>
+                    <label class="form-field"><span>安全協定</span><InputSelect @bind-Value="_form.SecurityProtocol"><option>PLAINTEXT</option><option>SSL</option><option>SASL_SSL</option><option>SASL_PLAINTEXT</option></InputSelect></label>
+                    <label class="form-field"><span>SASL 機制</span><InputSelect @bind-Value="_form.SaslMechanism"><option>SCRAM-SHA-512</option><option>SCRAM-SHA-256</option><option>PLAIN</option></InputSelect></label>
+                    <label class="form-field"><span>帳號</span><InputText @bind-Value="_form.Username" autocomplete="username" /></label>
+                    <label class="form-field"><span>密碼或金鑰</span><InputText @bind-Value="_form.Password" type="password" autocomplete="new-password" placeholder="留空以保留已儲存的密碼" /></label>
+                </div>
+            </EditForm>
+            @if (_saved) { <div class="notice notice-success">設定已儲存。密碼保存在伺服器端並已加密。</div> }
+            @if (_form.Id.Length > 0 && _form.Id != "demo") { <button class="text-button delete-connection" @onclick="DeleteAsync">移除此連線</button> }
+        </section>
+    </div>
+</section>
+
+@code {
+    private IReadOnlyList<ClusterSummary> _clusters = [];
+    private ConnectionFormModel _form = new();
+    private string? _status;
+    private bool _statusIsError, _saved, _busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAsync();
+        var current = await ClusterRegistry.GetAsync(Selection.SelectedClusterId);
+        if (current is not null) await Edit(current.Id); else NewConnection();
+    }
+
+    private async Task RefreshAsync() => _clusters = await ClusterRegistry.GetClustersAsync();
+    private void NewConnection() { _form = new(); _status = null; _saved = false; }
+
+    private async Task Edit(string id)
+    {
+        var item = await ClusterRegistry.GetAsync(id);
+        if (item is null) return;
+        _form = new ConnectionFormModel { Id = item.Id, Name = item.Name, BootstrapServers = item.BootstrapServers, SecurityProtocol = item.SecurityProtocol, SaslMechanism = item.SaslMechanism, Username = item.Username };
+        _status = null; _saved = false;
+    }
+
+    private async Task TestConnectionAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_form.Name) || string.IsNullOrWhiteSpace(_form.BootstrapServers)) { _status = "請先填寫連線名稱與 Bootstrap Servers。"; _statusIsError = true; return; }
+        _busy = true; _status = null;
+        try
+        {
+            var connection = await ClusterRegistry.SaveAsync(ToConnection(), _form.Password);
+            _form.Id = connection.Id;
+            _status = await KafkaAdmin.TestConnectionAsync(connection);
+            _statusIsError = false;
+        }
+        catch (Exception ex) { _status = ex.Message; _statusIsError = true; }
+        finally { _busy = false; await RefreshAsync(); }
+    }
+
+    private async Task SaveAsync()
+    {
+        _busy = true;
+        try
+        {
+            var connection = await ClusterRegistry.SaveAsync(ToConnection(), _form.Password);
+            _form.Id = connection.Id; _form.Password = ""; _saved = true; _status = null;
+            Selection.Select(connection.Id);
+            await RefreshAsync();
+        }
+        catch (Exception ex) { _status = ex.Message; _statusIsError = true; }
+        finally { _busy = false; }
+    }
+
+    private async Task DeleteAsync()
+    {
+        await ClusterRegistry.DeleteAsync(_form.Id);
+        var remaining = await ClusterRegistry.GetClustersAsync();
+        Selection.Select(remaining.FirstOrDefault()?.Id ?? "");
+        await RefreshAsync(); NewConnection();
+    }
+
+    private ClusterConnection ToConnection() => new()
+    {
+        Id = string.IsNullOrWhiteSpace(_form.Id) ? Guid.NewGuid().ToString("N") : _form.Id,
+        Name = _form.Name.Trim(), BootstrapServers = _form.BootstrapServers.Trim(), SecurityProtocol = _form.SecurityProtocol,
+        SaslMechanism = _form.SaslMechanism, Username = _form.Username.Trim()
+    };
+}

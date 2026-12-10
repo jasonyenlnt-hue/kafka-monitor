@@ -1,0 +1,46 @@
+@using System.Text.Json
+@inject IJSRuntime JS
+
+<aside class="inspector" aria-label="訊息詳情">
+    @if (Message is null)
+    {
+        <div class="inspector-empty">選取一筆訊息以查看詳細資料。</div>
+    }
+    else
+    {
+        <div class="inspector-header"><div><div class="eyebrow">MESSAGE</div><h2>訊息詳情</h2></div><button class="icon-button" @onclick="OnClose" aria-label="關閉訊息詳情">×</button></div>
+        <dl class="message-meta-grid">
+            <div class="meta-wide"><dt>時間</dt><dd>@(Message.Timestamp?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff") ?? "時間未知") · UTC+8</dd></div>
+            <div><dt>Partition</dt><dd>@Message.Partition</dd></div><div><dt>Offset</dt><dd>@Message.Offset.ToString("N0")</dd></div>
+            <div><dt>大小</dt><dd>@Message.SizeBytes B</dd></div><div><dt>Key</dt><dd class="key-cell">@(Message.Key ?? "null")</dd></div>
+        </dl>
+        <div class="payload-header"><div class="segmented-control">@foreach (var item in Formats) { <button class="segment-button @(Format == item ? "active" : "")" @onclick="() => Format = item">@item</button> }</div><button class="button button-secondary copy-button" @onclick="CopyAsync">複製</button></div>
+        <pre class="payload-viewer">@Payload</pre>
+        <section class="headers-section"><h3>Headers <span>@Message.Headers.Count</span></h3>
+            @if (Message.Headers.Count == 0) { <div class="no-headers">沒有 Headers</div> }
+            else { <dl class="header-list">@foreach (var header in Message.Headers) { <div @key="(header.Key, header.Value)"><dt>@header.Key</dt><dd>@header.Value</dd></div> }</dl> }
+        </section>
+    }
+</aside>
+
+@code {
+    [Parameter] public KafkaMessage? Message { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    private static readonly string[] Formats = ["JSON", "原始", "Base64"];
+    private string Format { get; set; } = "JSON";
+    private string Payload
+    {
+        get
+        {
+            if (Message is null) return "";
+            if (Format == "Base64") return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Message.Value));
+            if (Format == "JSON")
+            {
+                try { using var doc = JsonDocument.Parse(Message.Value); return JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = true }); }
+                catch (JsonException) { return Message.Value; }
+            }
+            return Message.Value;
+        }
+    }
+    private Task CopyAsync() => JS.InvokeVoidAsync("navigator.clipboard.writeText", Payload).AsTask();
+}

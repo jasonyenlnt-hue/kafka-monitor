@@ -1,0 +1,192 @@
+@page "/"
+@page "/topic/{TopicName}"
+@implements IDisposable
+@inject ClusterRegistry ClusterRegistry
+@inject KafkaTopicService TopicService
+@inject ClusterSelectionState Selection
+@inject NavigationManager Navigation
+
+<PageTitle>@_topic · Kafka Monitor</PageTitle>
+<div class="workspace">
+    <aside class="topics-sidebar" aria-label="Topic 清單">
+        <div class="sidebar-heading"><h2>Topics</h2><span class="count-pill">@_topics.Count</span></div>
+        <label class="topic-search"><span aria-hidden="true">⌕</span><span class="visually-hidden">搜尋 Topic</span><input placeholder="搜尋 Topic 名稱..." @bind="_topicSearch" @bind:event="oninput" /></label>
+        <label class="toggle-row"><span>顯示內部 Topic</span><input type="checkbox" @bind="_showInternal" /></label>
+        <nav class="topic-list">
+            @foreach (var topic in VisibleTopics)
+            {
+                <a @key="topic.Name" class="topic-link @(topic.Name == _topic ? "selected" : "")" href="/topic/@Uri.EscapeDataString(topic.Name)"><span class="topic-glyph">▱</span><span class="topic-name">@topic.Name</span><span class="topic-partitions">@topic.PartitionCount</span></a>
+            }
+        </nav>
+        <button class="refresh-topics" @onclick="LoadAsync" disabled="@_loading">↻ 重新整理</button>
+    </aside>
+
+    <section class="topic-workspace">
+        <div class="topic-heading"><div><div class="eyebrow">TOPIC</div><h1>@_topic</h1></div><span class="partition-summary">@_view.Metadata.Partitions.Count 個 Partitions</span></div>
+        <nav class="tabs" aria-label="Topic 資訊">
+            <button class="tab-button @Active("messages")" @onclick='() => SetTab("messages")'>訊息</button>
+            <button class="tab-button @Active("settings")" @onclick='() => SetTab("settings")'>設定</button>
+            <button class="tab-button @Active("groups")" @onclick='() => SetTab("groups")'>消費者群組</button>
+            <button class="tab-button @Active("partitions")" @onclick='() => SetTab("partitions")'>分割區</button>
+        </nav>
+
+        @if (_error is not null) { <div class="notice notice-error" role="alert">@_error <button class="text-button" @onclick="LoadAsync">重試</button></div> }
+        @if (_tab == "messages")
+        {
+            <div class="filter-bar">
+                <label class="filter-field"><span>時間區間</span><select @bind="_preset" @bind:after="ApplyPreset"><option value="hour">最近 1 小時</option><option value="day">最近 24 小時</option><option value="custom">自訂起訖時間</option><option value="all">全部保留期間</option></select></label>
+                @if (_preset == "custom") { <label class="filter-field date-field"><span>開始時間</span><input type="datetime-local" value="@_startLocal" @onchange="UpdateStartTime" /></label><label class="filter-field date-field"><span>結束時間</span><input type="datetime-local" value="@_endLocal" @onchange="UpdateEndTime" /></label> }
+                <label class="filter-field key-mode"><span>Key 比對</span><select @bind="_keyMode"><option>精確</option><option>包含</option><option>Null Key</option></select></label>
+                @if (_keyMode != "Null Key") { <label class="filter-field key-value"><span>Key</span><input placeholder="輸入 Key 值..." @bind="_key" @bind:event="oninput" /></label> }
+                <div class="filter-actions"><button class="button button-primary" @onclick="SearchAsync" disabled="@_loading">查詢</button><button class="button button-secondary" @onclick="ResetAsync" disabled="@_loading">重設</button></div>
+            </div>
+            @if (_view.IsDemo) { <div class="data-notice demo-notice">示範資料 · 顯示虛構訊息，不會連線至 Kafka</div> }
+            @if (_messagePage.Notice is not null) { <div class="data-notice">@_messagePage.Notice</div> }
+            <div class="results-meta"><span>@_messagePage.Total.ToString("N0") 筆訊息</span><span class="sort-label">時間由新到舊 · UTC+8</span><button class="text-button inspect-hint" @onclick="() => _showInspector = !_showInspector">@(_showInspector ? "隱藏訊息詳情" : "顯示訊息詳情")</button></div>
+            @if (_loading) { <div class="loading-state">載入 Topic 資料中…</div> }
+            else
+            {
+                <div class="results-layout @(_showInspector ? "with-inspector" : "")">
+                    <section class="message-list-panel" aria-label="訊息列表">
+                        <div class="table-scroll"><table class="message-table">
+                            <colgroup><col class="col-offset" /><col class="col-key" /><col class="col-value" /><col class="col-size" /><col class="col-partition" /><col class="col-time" /></colgroup>
+                            <thead><tr><th>Offset</th><th>Key</th><th>Value 預覽</th><th class="numeric-cell">大小</th><th>Partition</th><th aria-sort="descending">時間 ↓</th></tr></thead>
+                            <tbody>
+                                @foreach (var message in _messagePage.Items)
+                                {
+                                    <tr @key="(message.Partition, message.Offset)" class="message-row @(message == _selectedMessage ? "selected" : "")" @onclick="() => SelectMessage(message)">
+                                        <td class="mono-cell">@message.Offset.ToString("N0")</td><td class="mono-cell key-cell">@(message.Key ?? "null")</td><td class="value-cell">@Preview(message.Value)</td><td class="numeric-cell mono-cell">@message.SizeBytes B</td><td class="mono-cell">@message.Partition</td><td class="mono-cell time-cell">@FormatTime(message.Timestamp)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                        @if (_messagePage.Total == 0) { <div class="empty-results"><strong>找不到符合條件的訊息</strong><span>調整時間區間或 Key 篩選後再試一次。</span></div> }
+                        </div>
+                        <footer class="pagination"><span>@_messagePage.FirstItem–@_messagePage.LastItem / @_messagePage.Total 筆</span><label class="page-size-field"><span>每頁</span><select value="@_query.PageSize" @onchange="ChangePageSize"><option value="25">25 筆</option><option value="50">50 筆</option><option value="100">100 筆</option></select></label><div class="pager-actions"><button class="button button-secondary" @onclick="() => ChangePage(-1)" disabled="@(_messagePage.Page <= 1)">上一頁</button><span>@_messagePage.Page / @_messagePage.PageCount</span><button class="button button-secondary" @onclick="() => ChangePage(1)" disabled="@(_messagePage.Page >= _messagePage.PageCount)">下一頁</button></div></footer>
+                    </section>
+                    @if (_showInspector) { <MessageInspector Message="_selectedMessage" OnClose="() => _showInspector = false" /> }
+                </div>
+            }
+        }
+        else if (_tab == "settings")
+        {
+            <section class="info-panel"><div class="panel-toolbar"><h2>Topic 設定</h2><span>@_view.Metadata.Settings.Count 個設定</span></div><table class="data-table"><thead><tr><th>設定項目</th><th>有效值</th><th>來源</th></tr></thead><tbody>@foreach (var item in _view.Metadata.Settings) { <tr @key="item.Name"><td class="mono-cell">@item.Name</td><td class="mono-cell">@item.Value</td><td>@item.Source</td></tr> }</tbody></table></section>
+        }
+        else if (_tab == "groups")
+        {
+            <section class="info-panel"><div class="panel-toolbar"><h2>消費者群組</h2><span>依 Topic Offset 彙整</span></div><table class="data-table"><thead><tr><th>Group ID</th><th>狀態</th><th class="numeric-cell">成員</th><th class="numeric-cell">Lag</th></tr></thead><tbody>@foreach (var group in _view.Metadata.Groups) { <tr @key="group.GroupId"><td class="mono-cell">@group.GroupId</td><td>@group.State</td><td class="numeric-cell">@group.Members</td><td class="numeric-cell">@group.Lag.ToString("N0")</td></tr>@foreach (var p in group.Partitions) { <tr @key="(group.GroupId, p.Partition)" class="subrow"><td>Partition @p.Partition</td><td>Committed Offset @(p.CommittedOffset?.ToString("N0") ?? "未提交")</td><td class="numeric-cell">End @p.EndOffset.ToString("N0")</td><td class="numeric-cell">@(p.Lag?.ToString("N0") ?? "—")</td></tr> } }</tbody></table>@if (_view.Metadata.Groups.Count == 0) { <div class="inline-empty">此 Topic 沒有可顯示的 Consumer Group 資訊。</div> }</section>
+        }
+        else
+        {
+            <section class="info-panel"><div class="panel-toolbar"><h2>分割區</h2><span>Offset 基準依查詢時間更新</span></div><table class="data-table"><thead><tr><th>Partition</th><th>Leader</th><th>Replicas</th><th>ISR</th><th class="numeric-cell">Log Start Offset</th><th class="numeric-cell">End Offset</th></tr></thead><tbody>@foreach (var p in _view.Metadata.Partitions) { <tr @key="p.Id"><td class="mono-cell">@p.Id</td><td class="mono-cell">@(p.Leader < 0 ? "無 Leader" : p.Leader)</td><td class="mono-cell">@p.Replicas</td><td class="mono-cell">@p.InSyncReplicas</td><td class="numeric-cell mono-cell">@p.StartOffset.ToString("N0")</td><td class="numeric-cell mono-cell">@p.EndOffset.ToString("N0")</td></tr> }</tbody></table></section>
+        }
+    </section>
+</div>
+
+@code {
+    [Parameter] public string? TopicName { get; set; }
+    private IReadOnlyList<KafkaTopic> _topics = [];
+    private TopicMessageView _view = new();
+    private MessageSearchPage _messagePage = new([], 0, false, 1, 50);
+    private MessageQuery _query = new();
+    private ClusterConnection? _cluster;
+    private KafkaMessage? _selectedMessage;
+    private string _topic = "orders.events", _topicSearch = "", _tab = "messages", _preset = "hour", _keyMode = "包含", _key = "", _startLocal = "", _endLocal = "";
+    private string? _error;
+    private bool _showInternal, _showInspector = true, _loading;
+    private IReadOnlyList<KafkaTopic> VisibleTopics => _topics.Where(t => _showInternal || !t.Name.StartsWith('_')).Where(t => string.IsNullOrWhiteSpace(_topicSearch) || t.Name.Contains(_topicSearch, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    protected override async Task OnInitializedAsync()
+    {
+        Selection.Changed += OnClusterChanged;
+        _topic = TopicName ?? _topic;
+        await LoadAsync();
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        var requested = TopicName ?? "orders.events";
+        if (_topic != requested && !_loading) { _topic = requested; await LoadTopicAsync(); }
+    }
+
+    private async Task LoadAsync()
+    {
+        if (_loading) return;
+        _loading = true; _error = null;
+        try
+        {
+            if (string.IsNullOrEmpty(Selection.SelectedClusterId))
+            {
+                var first = (await ClusterRegistry.GetClustersAsync()).FirstOrDefault();
+                if (first is not null) Selection.Select(first.Id);
+            }
+            _cluster = await ClusterRegistry.GetAsync(Selection.SelectedClusterId);
+            if (_cluster is null) { _error = "請先新增 Kafka 叢集連線。"; return; }
+            _topics = await TopicService.ListTopicsAsync(_cluster);
+            if (_topics.Count == 0) { _view = new TopicMessageView { Topic = _topic }; _messagePage = new([], 0, false, 1, 50); return; }
+            if (!_topics.Any(t => t.Name == _topic)) { _topic = _topics[0].Name; Navigation.NavigateTo($"/topic/{Uri.EscapeDataString(_topic)}", replace: true); }
+            await LoadTopicAsync();
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _loading = false; }
+    }
+
+    private async Task LoadTopicAsync()
+    {
+        if (_cluster is null) return;
+        _view = await TopicService.LoadAsync(_cluster, _topic, _query);
+        if (_cluster.IsDemo)
+        {
+            var newest = _view.Messages.Max(m => m.Timestamp) ?? DateTimeOffset.Now;
+            _query.Start = newest.AddHours(-1); _query.End = newest;
+            _startLocal = newest.AddHours(-1).ToString("yyyy-MM-ddTHH:mm"); _endLocal = newest.ToString("yyyy-MM-ddTHH:mm");
+        }
+        else
+        {
+            var now = DateTimeOffset.Now; _query.Start = now.AddHours(-1); _query.End = now;
+            _startLocal = now.AddHours(-1).ToString("yyyy-MM-ddTHH:mm"); _endLocal = now.ToString("yyyy-MM-ddTHH:mm");
+        }
+        _query.Page = 1; _messagePage = _view.Search(_query); _selectedMessage = _messagePage.Items.FirstOrDefault();
+    }
+
+    private void OnClusterChanged() => _ = InvokeAsync(async () => { await LoadAsync(); StateHasChanged(); });
+    private string Active(string tab) => _tab == tab ? "active" : "";
+    private void SetTab(string tab) { _tab = tab; if (tab != "messages") _showInspector = false; }
+
+    private void ApplyPreset()
+    {
+        if (_preset is "custom" or "all") return;
+        var now = _cluster?.IsDemo == true ? (_view.Messages.Max(m => m.Timestamp) ?? DateTimeOffset.Now) : DateTimeOffset.Now;
+        var start = now.AddHours(_preset == "day" ? -24 : -1);
+        _startLocal = start.ToString("yyyy-MM-ddTHH:mm"); _endLocal = now.ToString("yyyy-MM-ddTHH:mm");
+    }
+
+    private async Task SearchAsync()
+    {
+        _error = null; _query.Page = 1; _query.KeyMode = _keyMode; _query.Key = _key; _query.NullKeyOnly = _keyMode == "Null Key";
+        _query.Start = _preset == "all" ? null : ParseLocal(_startLocal); _query.End = _preset == "all" ? null : ParseLocal(_endLocal);
+        if (_query.Start is not null && _query.End is not null && _query.Start >= _query.End) { _error = "開始時間必須早於結束時間。"; return; }
+        await ReloadMessagesAsync();
+    }
+
+    private async Task ResetAsync() { _preset = "hour"; _keyMode = "包含"; _key = ""; ApplyPreset(); await SearchAsync(); }
+    private async Task ReloadMessagesAsync()
+    {
+        if (_cluster is null) return;
+        _loading = true;
+        try { _view = await TopicService.LoadAsync(_cluster, _topic, _query); _messagePage = _view.Search(_query); _selectedMessage = _messagePage.Items.FirstOrDefault(); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _loading = false; }
+    }
+
+    private void ChangePage(int direction) { _query.Page = Math.Clamp(_messagePage.Page + direction, 1, _messagePage.PageCount); _messagePage = _view.Search(_query); _selectedMessage = _messagePage.Items.FirstOrDefault(); }
+    private void ChangePageSize(ChangeEventArgs args) { if (int.TryParse(args.Value?.ToString(), out var size)) { _query.PageSize = size; _query.Page = 1; _messagePage = _view.Search(_query); _selectedMessage = _messagePage.Items.FirstOrDefault(); } }
+    private void UpdateStartTime(ChangeEventArgs args) => _startLocal = args.Value?.ToString() ?? "";
+    private void UpdateEndTime(ChangeEventArgs args) => _endLocal = args.Value?.ToString() ?? "";
+    private void SelectMessage(KafkaMessage message) { _selectedMessage = message; _showInspector = true; }
+    private static DateTimeOffset? ParseLocal(string value) => DateTime.TryParse(value, out var dt) ? new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Unspecified), TimeZoneInfo.Local.GetUtcOffset(dt)) : null;
+    private static string FormatTime(DateTimeOffset? time) => time?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff") ?? "時間未知";
+    private static string Preview(string value) { var compact = string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)); return compact.Length > 115 ? compact[..115] + "…" : compact; }
+
+    public void Dispose() => Selection.Changed -= OnClusterChanged;
+}

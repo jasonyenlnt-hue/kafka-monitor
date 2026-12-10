@@ -1,0 +1,10 @@
+.vs/
+**/bin/
+**/obj/
+**/.packages/
+.dotnet-home/
+.appdata/
+KafkaMonitor/App_Data/
+KafkaMonitor/wwwroot/lib/bootstrap/
+*.user
+*.suo

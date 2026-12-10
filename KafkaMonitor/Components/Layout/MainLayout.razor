@@ -1,0 +1,45 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject ClusterRegistry ClusterRegistry
+@inject ClusterSelectionState Selection
+@inject NavigationManager Navigation
+
+<header class="app-header">
+    <a class="brand" href="/" aria-label="Kafka Monitor 首頁"><span class="brand-mark">K</span><span>Kafka Monitor</span></a>
+    <div class="cluster-switcher">
+        <label for="active-cluster">叢集</label>
+        <select id="active-cluster" value="@Selection.SelectedClusterId" @onchange="SelectClusterAsync">
+            @foreach (var cluster in _clusters) { <option value="@cluster.Id">@cluster.Name</option> }
+        </select>
+        @if (_active?.IsDemo == true) { <span class="status-badge status-demo">示範資料</span> }
+        else if (_active is not null) { <span class="status-badge @(_connected ? "status-ok" : "status-idle")"><span class="status-dot"></span>@(_connected ? "已連線" : "尚未測試")</span> }
+    </div>
+    <a class="button button-secondary header-action" href="/connections"><span aria-hidden="true">▣</span><span>連線管理</span></a>
+</header>
+<main class="app-content">@Body</main>
+
+@code {
+    private IReadOnlyList<ClusterSummary> _clusters = [];
+    private ClusterSummary? _active;
+    private bool _connected;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _clusters = await ClusterRegistry.GetClustersAsync();
+        if (string.IsNullOrEmpty(Selection.SelectedClusterId) && _clusters.Count > 0) Selection.Select(_clusters[0].Id);
+        UpdateActive();
+        Selection.Changed += OnSelectionChanged;
+    }
+
+    private void OnSelectionChanged() => _ = InvokeAsync(async () => { _clusters = await ClusterRegistry.GetClustersAsync(); UpdateActive(); _connected = false; StateHasChanged(); });
+    private void UpdateActive() => _active = _clusters.FirstOrDefault(cluster => cluster.Id == Selection.SelectedClusterId);
+
+    private Task SelectClusterAsync(ChangeEventArgs args)
+    {
+        if (args.Value?.ToString() is { Length: > 0 } id) Selection.Select(id);
+        if (Navigation.Uri.Contains("/connections", StringComparison.OrdinalIgnoreCase)) Navigation.NavigateTo("/");
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() => Selection.Changed -= OnSelectionChanged;
+}
